@@ -1,3 +1,5 @@
+`timescale 1ns/1ps
+
 // ============================================================
 // mac_accel_top.v
 // Top-level wrapper: memory-mapped interface, per frozen contract
@@ -31,7 +33,18 @@ module mac_accel_top #(
     localparam INPTR_OFF  = 4'h8;
     localparam OUT_OFF    = 4'hC;
 
-    wire [3:0] reg_addr = addr[3:0];
+    // base address decode: only respond within our 16-byte window at
+    // 0x4000_0000..0x4000_000F. addr[3:0] selects the register, addr[31:4]
+    // must match the fixed base - without this, wr_en/rd_en at ANY address
+    // whose low 4 bits alias 0x0/0x4/0x8/0xC would hit these registers,
+    // which is fine standalone but wrong once PicoRV32 drives a real
+    // system-wide address bus with other peripherals/memory in the map.
+    localparam [27:0] BASE_ADDR = 28'h4000_000; // addr[31:4]
+
+    wire [3:0]  reg_addr   = addr[3:0];
+    wire        addr_hit   = (addr[31:4] == BASE_ADDR);
+    wire        wr_hit     = wr_en && addr_hit;
+    wire        rd_hit     = rd_en && addr_hit;
 
     reg        start_reg;
     reg [31:0] input_ptr;
@@ -52,14 +65,14 @@ module mac_accel_top #(
         end else begin
             start_reg <= 1'b0;
             clear_done_pulse <= 1'b0;
-            if (wr_en) begin
+            if (wr_hit) begin
                 case (reg_addr)
                     CTRL_OFF:  start_reg <= wdata[0];
                     INPTR_OFF: input_ptr <= wdata;
                     default: ;
                 endcase
             end
-            if (rd_en && reg_addr == OUT_OFF) begin
+            if (rd_hit && reg_addr == OUT_OFF) begin
                 clear_done_pulse <= 1'b1; // reading OUTPUT clears DONE
             end
         end
@@ -67,14 +80,18 @@ module mac_accel_top #(
 
     // ---- register reads ----
     always @(*) begin
-        case (reg_addr)
-            STATUS_OFF: rdata = {30'b0, done, busy};
-            INPTR_OFF:  rdata = input_ptr;
-            OUT_OFF:    rdata = acc_result[31:0];
-            default:    rdata = 32'h0;
-        endcase
+        if (addr_hit) begin
+            case (reg_addr)
+                STATUS_OFF: rdata = {30'b0, done, busy};
+                INPTR_OFF:  rdata = input_ptr;
+                OUT_OFF:    rdata = acc_result[31:0];
+                default:    rdata = 32'h0;
+            endcase
+        end else begin
+            rdata = 32'h0;   // or high-Z on a real shared bus; see note below
+        end
     end
-
+    
     ctrl_fsm #(.NUM_MACS(NUM_MACS)) u_fsm (
         .clk(clk), .rst_n(rst_n),
         .start(start_reg),

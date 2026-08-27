@@ -13,10 +13,10 @@ module tb_mac_accel_top;
     parameter NUM_MACS   = 16;
 
     // register offsets, per frozen contract
-    localparam CTRL_OFF   = 32'h0;
-    localparam STATUS_OFF = 32'h4;
-    localparam INPTR_OFF  = 32'h8;
-    localparam OUT_OFF    = 32'hC;
+    localparam CTRL_OFF   = 32'h4000_0000;
+    localparam STATUS_OFF = 32'h4000_0004;
+    localparam INPTR_OFF  = 32'h4000_0008;
+    localparam OUT_OFF    = 32'h4000_000C;
 
     reg clk, rst_n;
     reg [31:0] addr, wdata;

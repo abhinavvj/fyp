@@ -1,3 +1,5 @@
+`timescale 1ns/1ps
+
 // ============================================================
 // csa_3to2.v
 // Carry-save adder (3:2 compressor), bit-sliced from full_adder.

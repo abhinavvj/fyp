@@ -1,3 +1,5 @@
+`timescale 1ns/1ps
+
 // ============================================================
 // ctrl_fsm.v
 // Control FSM: IDLE -> LOAD -> COMPUTE -> DONE

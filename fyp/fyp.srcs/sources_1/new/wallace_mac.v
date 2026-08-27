@@ -1,3 +1,5 @@
+`timescale 1ns/1ps
+
 // ============================================================
 // wallace_mac.v
 // 8x8 signed multiply via Wallace tree reduction (built from verified

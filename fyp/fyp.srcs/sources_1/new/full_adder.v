@@ -1,3 +1,5 @@
+`timescale 1ns/1ps
+
 // ============================================================
 // full_adder.v
 // Single-bit full adder: sum = x^y^cin, cout = majority(x,y,cin)
