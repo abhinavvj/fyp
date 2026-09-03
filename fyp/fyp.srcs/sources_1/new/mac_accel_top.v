@@ -11,7 +11,9 @@
 module mac_accel_top #(
     parameter DATA_WIDTH = 8,
     parameter ACC_WIDTH  = 32,
-    parameter NUM_MACS   = 16
+    parameter NUM_MACS   = 16,
+    parameter APPROX_MODE = 0,
+    parameter APPROX_LSBS = 4
 )(
     input  wire        clk,
     input  wire         rst_n,
@@ -103,7 +105,7 @@ module mac_accel_top #(
         .clear_done(clear_done_pulse)
     );
 
-    wallace_mac #(.DATA_WIDTH(DATA_WIDTH), .ACC_WIDTH(ACC_WIDTH)) u_mac (
+    wallace_mac #(.DATA_WIDTH(DATA_WIDTH), .ACC_WIDTH(ACC_WIDTH), .APPROX_MODE(APPROX_MODE), .APPROX_LSBS(APPROX_LSBS)) u_mac (
         .clk(clk), .rst_n(rst_n),
         .valid_in(mac_valid_in),
         .a(bram_a), .b(bram_b),
