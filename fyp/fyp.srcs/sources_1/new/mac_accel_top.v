@@ -24,7 +24,9 @@ module mac_accel_top #(
     parameter ACC_WIDTH   = 32,
     parameter NUM_MACS    = 16, // reset default, not fixed transaction size
     parameter APPROX_MODE = 0,
-    parameter APPROX_LSBS = 4
+    parameter APPROX_LSBS = 4,
+    parameter [32:0] FEATURE_DEPTH = 33'h1_0000_0000,
+    parameter [32:0] WEIGHT_DEPTH  = 33'h1_0000_0000
 )(
     input  wire clk,
     input  wire rst_n,
@@ -33,6 +35,8 @@ module mac_accel_top #(
     input  wire wr_en,
     input  wire rd_en,
     output reg  [31:0] rdata,
+    
+    output wire busy,
 
     // One-cycle synchronous BRAM read interface.
     // Both memories sample enable/address on the same rising edge.
@@ -67,7 +71,7 @@ module mac_accel_top #(
 
     reg error_reg;
 
-    wire busy, done;
+    wire done;
     wire mac_valid_in, mac_valid_out, accum_clear;
     wire [COUNT_WIDTH-1:0] fetch_index;
     wire signed [ACC_WIDTH-1:0] acc_result;
@@ -81,7 +85,14 @@ module mac_accel_top #(
     wire count_ok = (count_cfg[31:16] == 0) &&
                     (count_cfg[15:0] != 0);
 
-    wire start_ok = start_req && !busy && !done && count_ok;
+    wire [32:0] feature_end = {1'b0, feature_ptr} + {1'b0, count_cfg};
+                    
+    wire [32:0] weight_end = {1'b0, weight_ptr} + {1'b0, count_cfg};
+                    
+    wire range_ok = (feature_end <= FEATURE_DEPTH) && (weight_end <= WEIGHT_DEPTH);
+                    
+    wire start_ok = start_req && !busy && !done && count_ok && range_ok;
+                        
     wire clear_done = rd_hit && (reg_addr == OUTPUT_OFF) && done;
 
     // Addresses refer to INT8 elements within their respective banks.
