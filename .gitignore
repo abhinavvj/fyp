@@ -25,3 +25,5 @@
 **/*.sim/
 **/*.gen/
 **/*.Xil/
+
+/fyp/synthesis_results/

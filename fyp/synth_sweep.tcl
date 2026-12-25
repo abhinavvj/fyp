@@ -1,6 +1,6 @@
 # Automated exact and approximate accelerator synthesis
 
-set root "C:/Users/91994/Desktop/vivado/fyp"
+set root [file dirname [file normalize [info script]]]
 set src "$root/fyp.srcs/sources_1/new"
 set out "$root/synthesis_results"
 
