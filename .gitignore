@@ -1,5 +1,27 @@
+# Ignore everything by default
 *
 !*/
+
+# Source files
 !*.v
 !*.sv
+!*.vh
+!*.svh
+!*.xdc
+!*.mem
+!*.coe
+
+# Project and automation
+!*.xpr
+!*.tcl
+!*.md
 !.gitignore
+
+# Vivado-generated directories
+**/*.cache/
+**/*.hw/
+**/*.ip_user_files/
+**/*.runs/
+**/*.sim/
+**/*.gen/
+**/*.Xil/

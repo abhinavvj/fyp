@@ -1,63 +1,147 @@
 // ============================================================
 // tb_mac_accel_top.sv
-// Full-system testbench for mac_accel_top: behavioral BRAM model +
-// register-interface driver (mimics RISC-V core) + golden-reference
-// check over NUM_MACS accumulated MAC operations.
+// Accelerator-level testbench with behavioral BRAM,
+// register-interface driver and bit-accurate reference model.
 //
-// APPROX_MODE = 0 (exact): mismatches are functional bugs -> counted
-//   as errors, PASS/FAIL asserted.
-// APPROX_MODE = 1/2 (Config A/B): mismatches are expected approximation
-//   error, not bugs -> NOT counted as errors; instead accumulated into
-//   MAE/MRED/max-error statistics for the report.
+// APPROX_MODE = 0: exact arithmetic.
+// APPROX_MODE = 1: approximation in first reduction stage.
+// APPROX_MODE = 2: approximation across all reduction stages.
+//
+// AUTO_FINISH = 1: standalone simulation.
+// AUTO_FINISH = 0: concurrent configuration testing.
 // ============================================================
+
 `timescale 1ns/1ps
 
-module tb_mac_accel_top;
+package mac_ref_pkg;
 
-    parameter DATA_WIDTH  = 8;
-    parameter ACC_WIDTH   = 32;
-    parameter NUM_MACS    = 16;
-    parameter APPROX_MODE = 0;
-    parameter NUM_RAND_TESTS = 20;   // Test 5: error-characterization sweep
-    parameter APPROX_LSBS = 4;
+    // Carry is shifted here before returning.
+    function automatic logic [31:0] compress(
+        input logic [15:0] x, y, z,
+        input int L
+    );
 
-    // register offsets, per frozen contract
+        logic [15:0] s, c, mask, shifted_carry;
+
+        s = x ^ y ^ z;
+        c = (x & y) | (y & z) | (x & z);
+
+        mask = (16'h0001 << L) - 1;
+
+        c = (c & ~mask) | ((x | y) & mask);
+
+        shifted_carry = c << 1;
+
+        return {shifted_carry, s};
+
+    endfunction
+
+
+    function automatic logic signed [15:0] product_ref(
+        input logic signed [7:0] a, b,
+        input int mode,
+        input int L
+    );
+
+        logic signed [15:0] b_ext;
+        logic [15:0] pp [0:7];
+
+        logic [31:0] t00, t01;
+        logic [31:0] t10, t11;
+        logic [31:0] t20, t30;
+
+        int l0, later_l;
+
+        b_ext = {{8{b[7]}}, b};
+
+        for (int i = 0; i < 7; i++)
+            pp[i] = a[i] ? (b_ext << i) : 16'd0;
+
+        pp[7] = a[7] ? -(b_ext << 7) : 16'd0;
+
+        l0      = (mode != 0) ? L : 0;
+        later_l = (mode == 2) ? L : 0;
+
+        t00 = compress(pp[0], pp[1], pp[2], l0);
+        t01 = compress(pp[3], pp[4], pp[5], l0);
+
+        t10 = compress(
+            t00[15:0], t00[31:16],
+            t01[15:0], later_l
+        );
+
+        t11 = compress(
+            t01[31:16], pp[6], pp[7], later_l
+        );
+
+        t20 = compress(
+            t10[15:0], t10[31:16],
+            t11[15:0], later_l
+        );
+
+        t30 = compress(
+            t20[15:0], t20[31:16],
+            t11[31:16], later_l
+        );
+
+        return $signed(t30[15:0] + t30[31:16]);
+
+    endfunction
+
+endpackage
+
+
+module tb_mac_accel_top(
+    output reg finished
+);
+
+    import mac_ref_pkg::*;
+
+    parameter DATA_WIDTH     = 8;
+    parameter ACC_WIDTH      = 32;
+    parameter NUM_MACS       = 16;
+    parameter APPROX_MODE    = 0;
+    parameter APPROX_LSBS    = 2;
+    parameter NUM_RAND_TESTS = 1000;
+    parameter AUTO_FINISH    = 1;
+
     localparam CTRL_OFF   = 32'h4000_0000;
     localparam STATUS_OFF = 32'h4000_0004;
     localparam INPTR_OFF  = 32'h4000_0008;
     localparam OUT_OFF    = 32'h4000_000C;
 
-    reg clk, rst_n;
+    reg clk = 0;
+    reg rst_n = 0;
+
     reg [31:0] addr, wdata;
     reg wr_en, rd_en;
     wire [31:0] rdata;
 
     wire [31:0] bram_addr;
-    reg signed [DATA_WIDTH-1:0] bram_a, bram_b;
+    reg signed [7:0] bram_a, bram_b;
 
-    integer errors   = 0;   // functional bugs only (mismatches in EXACT mode)
-    integer test_num = 0;
+    reg signed [7:0] feature_mem [0:511];
+    reg signed [7:0] weight_mem  [0:511];
 
-    // ---- error-characterization accumulators (used for APPROX_MODE != 0) ----
-    real total_abs_err   = 0.0;
-    real total_sq_err    = 0.0;
-    real total_rel_err   = 0.0;
-    integer rel_err_count = 0;   // excludes golden==0 cases from MRED denom
-    integer max_abs_err   = 0;
+    integer seed = 123456;
+    integer test_count = 0;
+    integer error_count = 0;
+    integer rel_count = 0;
 
-    // ---- behavioral BRAM model ----
-    // Two parallel INT8 memories (features, weights), addressed by
-    // bram_addr = input_ptr + fetch_addr. Populated per test case
-    // before each run; combinational read, matching mac_accel_top's
-    // assumption of same-cycle bram_a/bram_b validity for a given
-    // bram_addr.
-    reg signed [DATA_WIDTH-1:0] feature_mem [0:511];
-    reg signed [DATA_WIDTH-1:0] weight_mem  [0:511];
+    real sum_signed = 0.0;
+    real sum_abs    = 0.0;
+    real sum_sq     = 0.0;
+    real sum_rel    = 0.0;
+    real max_error  = 0.0;
 
+    always #5 clk = ~clk;
+
+    // Behavioral memory model for current accelerator.
     always @(*) begin
         bram_a = feature_mem[bram_addr[8:0]];
         bram_b = weight_mem[bram_addr[8:0]];
     end
+
 
     mac_accel_top #(
         .DATA_WIDTH(DATA_WIDTH),
@@ -66,182 +150,255 @@ module tb_mac_accel_top;
         .APPROX_MODE(APPROX_MODE),
         .APPROX_LSBS(APPROX_LSBS)
     ) dut (
-        .clk(clk), .rst_n(rst_n),
-        .addr(addr), .wdata(wdata), .wr_en(wr_en), .rd_en(rd_en), .rdata(rdata),
-        .bram_addr(bram_addr), .bram_a(bram_a), .bram_b(bram_b)
+        .clk(clk),
+        .rst_n(rst_n),
+        .addr(addr),
+        .wdata(wdata),
+        .wr_en(wr_en),
+        .rd_en(rd_en),
+        .rdata(rdata),
+        .bram_addr(bram_addr),
+        .bram_a(bram_a),
+        .bram_b(bram_b)
     );
 
-    always #5 clk = ~clk;
 
-    // ---- register-interface helper tasks (mimic RISC-V core) ----
-    task reg_write(input [31:0] a, input [31:0] d);
-        begin
-            @(negedge clk);
-            addr = a; wdata = d; wr_en = 1'b1; rd_en = 1'b0;
-            @(negedge clk);
-            wr_en = 1'b0;
-        end
+    task automatic reg_write(
+        input [31:0] a,
+        input [31:0] d
+    );
+
+        @(negedge clk);
+        addr = a;
+        wdata = d;
+        wr_en = 1;
+        rd_en = 0;
+
+        @(negedge clk);
+        wr_en = 0;
+
     endtask
 
-    task reg_read(input [31:0] a, output [31:0] d);
-        begin
-            @(negedge clk);
-            addr = a; rd_en = 1'b1; wr_en = 1'b0;
-            #1;                 // allow combinational rdata to settle
-            d = rdata;
-            @(negedge clk);
-            rd_en = 1'b0;
-        end
+
+    task automatic reg_read(
+        input [31:0] a,
+        output [31:0] d
+    );
+
+        @(negedge clk);
+        addr = a;
+        rd_en = 1;
+        wr_en = 0;
+
+        #1;
+        d = rdata;
+
+        @(negedge clk);
+        rd_en = 0;
+
     endtask
 
-    task poll_done;
+
+    task automatic poll_done;
+
         reg [31:0] status;
         integer timeout;
-        begin
-            status = 0;
-            timeout = 0;
-            while (!status[1] && timeout < 1000) begin  // STATUS.DONE = bit1
-                reg_read(STATUS_OFF, status);
-                timeout = timeout + 1;
-            end
-            if (timeout >= 1000) begin
-                $display("TIMEOUT: STATUS.DONE never asserted (test %0d)", test_num);
-                errors = errors + 1;
-            end
+
+        status = 0;
+        timeout = 0;
+
+        while ((status[1] !== 1'b1) &&
+               timeout < 1000) begin
+
+            reg_read(STATUS_OFF, status);
+            timeout++;
         end
+
+        if (status[1] !== 1'b1)
+            $fatal(1, "Accelerator DONE timeout");
+
     endtask
 
-    // ---- one full inference run ----
-    // verbose: print PASS/MISMATCH per test (suppress for the large
-    // NUM_RAND_TESTS sweep to keep the transcript readable; stats are
-    // still accumulated either way)
-    task run_inference(input [31:0] base_ptr, input signed [ACC_WIDTH-1:0] golden,
-                        input verbose);
+
+    task automatic run_test(
+        input integer base_ptr
+    );
+
+        integer signed golden;
+        integer signed approximate_golden;
         reg [31:0] result;
-        integer diff;
-        real rel;
-        begin
-            test_num = test_num + 1;
 
-            reg_write(INPTR_OFF, base_ptr);
-            reg_write(CTRL_OFF, 32'h1);      // CTRL.START = 1
+        longint signed diff;
+        real err, abs_err;
 
-            poll_done;
-            reg_read(OUT_OFF, result);
+        golden = 0;
+        approximate_golden = 0;
 
-            diff = $signed(result) - golden;
+        for (int i = 0; i < NUM_MACS; i++) begin
 
-            // ---- functional check: only meaningful in exact mode ----
-            if (APPROX_MODE == 0) begin
-                if ($signed(result) !== golden) begin
-                    if (verbose)
-                        $display("MISMATCH test %0d: base_ptr=%0d dut_out=%0d golden=%0d",
-                                  test_num, base_ptr, $signed(result), golden);
-                    errors = errors + 1;
-                end else if (verbose) begin
-                    $display("PASS test %0d: base_ptr=%0d result=%0d", test_num, base_ptr, $signed(result));
-                end
-            end else if (verbose) begin
-                $display("test %0d: base_ptr=%0d dut_out=%0d golden=%0d diff=%0d",
-                          test_num, base_ptr, $signed(result), golden, diff);
-            end
+            golden +=
+                $signed(feature_mem[base_ptr+i]) *
+                $signed(weight_mem[base_ptr+i]);
 
-            // ---- error-statistics accumulation (all modes; trivially 0 for exact) ----
-            total_abs_err = total_abs_err + (diff < 0 ? -diff : diff);
-            total_sq_err  = total_sq_err + (diff * diff);
-            if ((diff < 0 ? -diff : diff) > max_abs_err)
-                max_abs_err = (diff < 0 ? -diff : diff);
-            if ((golden < 0 ? -golden : golden) > 100) begin
-                rel = (diff < 0 ? -diff : diff) / $itor(golden < 0 ? -golden : golden);
-                total_rel_err = total_rel_err + rel;
-                rel_err_count = rel_err_count + 1;
-            end
+            approximate_golden += $signed(
+                product_ref(
+                    feature_mem[base_ptr+i],
+                    weight_mem[base_ptr+i],
+                    APPROX_MODE,
+                    APPROX_LSBS
+                )
+            );
+
         end
+
+        reg_write(INPTR_OFF, base_ptr);
+        reg_write(CTRL_OFF, 32'h1);
+
+        poll_done();
+        reg_read(OUT_OFF, result);
+
+        // Compare against expected arithmetic for the mode.
+        if ($signed(result) !== approximate_golden) begin
+
+            $fatal(1,
+                "RTL mismatch: test=%0d RTL=%0d expected=%0d",
+                test_count,
+                $signed(result),
+                approximate_golden
+            );
+
+        end
+
+        if (APPROX_MODE == 0 &&
+            $signed(result) !== golden)
+            $fatal(1, "Exact-mode arithmetic mismatch");
+
+        // Characterize deviation from exact arithmetic.
+        diff = longint'($signed(result)) -
+               longint'(golden);
+
+        err = diff;
+        abs_err = (err < 0.0) ? -err : err;
+
+        sum_signed += err;
+        sum_abs += abs_err;
+        sum_sq += err * err;
+
+        if (diff != 0)
+            error_count++;
+
+        if (abs_err > max_error)
+            max_error = abs_err;
+
+        // Standard MRED: exclude only zero references.
+        if (golden != 0) begin
+
+            sum_rel += abs_err /
+                ((golden < 0) ?
+                -1.0 * golden : 1.0 * golden);
+
+            rel_count++;
+
+        end
+
+        test_count++;
+
     endtask
 
-    // ---- test sequence ----
-    integer i, t;
-    reg signed [ACC_WIDTH-1:0] golden_acc;
 
     initial begin
-        clk = 0; rst_n = 0; addr = 0; wdata = 0; wr_en = 0; rd_en = 0;
-        #12 rst_n = 1;
 
-        // ---- Test 1: fixed known vectors at base_ptr = 0 ----
-        golden_acc = 0;
-        for (i = 0; i < NUM_MACS; i = i + 1) begin
-            feature_mem[i] = i - 8;         // -8..7
-            weight_mem[i]  = (i % 2) ? 8'sd3 : -8'sd2;
-            golden_acc = golden_acc + (feature_mem[i] * weight_mem[i]);
+        // Completion signal for concurrent verification.
+        finished = 0;
+
+        addr = 0;
+        wdata = 0;
+        wr_en = 0;
+        rd_en = 0;
+
+        #12;
+        rst_n = 1;
+
+        // Test 1: signed directed operands.
+        for (int i = 0; i < NUM_MACS; i++) begin
+            feature_mem[i] = i - 8;
+            weight_mem[i] = (i % 2) ? 3 : -2;
         end
-        run_inference(32'd0, golden_acc, 1);
+        run_test(0);
 
-        // ---- Test 2: randomized vectors at base_ptr = 32 ----
-        golden_acc = 0;
-        for (i = 0; i < NUM_MACS; i = i + 1) begin
-            feature_mem[32+i] = $random;
-            weight_mem[32+i]  = $random;
-            golden_acc = golden_acc + (feature_mem[32+i] * weight_mem[32+i]);
+        // Test 2: randomized operands.
+        for (int i = 0; i < NUM_MACS; i++) begin
+            feature_mem[32+i] = $random(seed);
+            weight_mem[32+i] = $random(seed);
         end
-        run_inference(32'd32, golden_acc, 1);
+        run_test(32);
 
-        // ---- Test 3: back-to-back inference, no reset in between,
-        //              base_ptr = 64, checks FSM/fetch_addr reset on
-        //              new START rather than only on rst_n ----
-        golden_acc = 0;
-        for (i = 0; i < NUM_MACS; i = i + 1) begin
-            feature_mem[64+i] = 8'sd127;    // max positive, stress accumulation
-            weight_mem[64+i]  = 8'sd127;
-            golden_acc = golden_acc + (feature_mem[64+i] * weight_mem[64+i]);
+        // Test 3: maximum positive operands.
+        for (int i = 0; i < NUM_MACS; i++) begin
+            feature_mem[64+i] = 127;
+            weight_mem[64+i] = 127;
         end
-        run_inference(32'd64, golden_acc, 1);
+        run_test(64);
 
-        // ---- Test 4: all-zero operands (degenerate case) ----
-        golden_acc = 0;
-        for (i = 0; i < NUM_MACS; i = i + 1) begin
-            feature_mem[96+i] = 8'sd0;
-            weight_mem[96+i]  = 8'sd0;
+        // Test 4: zero operands.
+        for (int i = 0; i < NUM_MACS; i++) begin
+            feature_mem[96+i] = 0;
+            weight_mem[96+i] = 0;
         end
-        run_inference(32'd96, golden_acc, 1);
+        run_test(96);
 
-        // ---- Test 5: randomized sweep for error characterization ----
-        // Not a pass/fail check (irrelevant for exact mode; expected to
-        // deviate for approx modes). Purely feeds MAE/MRED/max-error
-        // stats below. Uses a rolling base_ptr into feature_mem/weight_mem
-        // (128 + t*NUM_MACS), bounded by the 512-entry BRAM model.
-        for (t = 0; t < NUM_RAND_TESTS; t = t + 1) begin
-            golden_acc = 0;
-            for (i = 0; i < NUM_MACS; i = i + 1) begin
-                feature_mem[128 + t*NUM_MACS + i] = $random;
-                weight_mem [128 + t*NUM_MACS + i] = $random;
-                golden_acc = golden_acc +
-                    (feature_mem[128 + t*NUM_MACS + i] * weight_mem[128 + t*NUM_MACS + i]);
+        // Larger randomized characterization.
+        // Reuse memory rather than exceeding its capacity.
+        for (int t = 0; t < NUM_RAND_TESTS; t++) begin
+
+            for (int i = 0; i < NUM_MACS; i++) begin
+                feature_mem[128+i] = $random(seed);
+                weight_mem[128+i] = $random(seed);
             end
-            run_inference(128 + t*NUM_MACS, golden_acc, 0);
+
+            run_test(128);
+
         end
 
-        // ---- summary ----
-        if (APPROX_MODE == 0) begin
-            if (errors == 0)
-                $display("FULL-SYSTEM TB (EXACT): PASS, all %0d tests matched golden reference", test_num);
-            else
-                $display("FULL-SYSTEM TB (EXACT): FAIL, %0d/%0d tests mismatched", errors, test_num);
-        end else begin
-            $display("FULL-SYSTEM TB (APPROX_MODE=%0d): %0d tests run, %0d functional errors (STATUS.DONE timeouts only)",
-                       APPROX_MODE, test_num, errors);
-        end
+        $display("==================================");
+        $display("RTL FUNCTIONAL VERIFICATION: PASS");
+        $display("APPROX_MODE = %0d", APPROX_MODE);
+        $display("APPROX_LSBS = %0d", APPROX_LSBS);
+        $display("Tests       = %0d", test_count);
 
-        $display("---- Error statistics (over %0d inferences) ----", test_num);
-        $display("MAE            = %f", total_abs_err / test_num);
-        $display("MSE            = %f", total_sq_err  / test_num);
-        $display("Max |error|    = %0d", max_abs_err);
-        if (rel_err_count > 0)
-            $display("MRED           = %f  (over %0d non-zero-golden cases)", total_rel_err / rel_err_count, rel_err_count);
+        $display("ME          = %f",
+                 sum_signed / test_count);
+
+        $display("MAE         = %f",
+                 sum_abs / test_count);
+
+        $display("MSE         = %f",
+                 sum_sq / test_count);
+
+        $display("NMED        = %f",
+                 sum_abs /
+                 (test_count * NUM_MACS * 16384.0));
+
+        $display("Max error   = %f", max_error);
+
+        $display("Error rate  = %f%%",
+                 100.0 * error_count / test_count);
+
+        if (rel_count != 0)
+            $display("MRED        = %f (%0d nonzero references)",
+                     sum_rel / rel_count, rel_count);
         else
-            $display("MRED           = N/A (no non-zero-golden cases)");
-        $display("MRED           = %f  (over %0d cases with |golden|>100)", total_rel_err / rel_err_count, rel_err_count);
+            $display("MRED        = N/A");
 
-        $finish;
+        $display("==================================");
+
+        // Notify the parent testbench.
+        finished = 1;
+
+        // Terminate only when running independently.
+        if (AUTO_FINISH)
+            $finish;
+
     end
 
 endmodule

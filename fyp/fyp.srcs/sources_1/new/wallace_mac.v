@@ -15,7 +15,7 @@
 // Row 7 (sign-bit-weighted row) is negated, not added as-is.
 //
 // Reduction: standard CSA (carry-save adder) tree using bit-sliced full
-// adders (csa_3to2.v / csa_3to2_approx below), verified standalone before
+// adders (csa_3to2.v / csa_3to2_approx.v), verified standalone before
 // use here. Two's-complement addition is bitwise-identical to unsigned
 // addition (ignoring final interpretation), so the CSA tree operates on
 // the bit patterns directly; only the final addition needs to be a true
@@ -26,24 +26,6 @@
 // Sum kept exact; Cout approximated as (A OR B), dropping Cin from the
 // majority function. Verified error profile: 2/8 input cases in error
 // (010, 100), each +2 magnitude, ER=25%, MED=0.5, MSE=1.0 (per-bit-slice).
-module csa_3to2_approx #(parameter WIDTH = 8, parameter APPROX_LSBS = 6) (
-    input  wire [WIDTH-1:0] in0,
-    input  wire [WIDTH-1:0] in1,
-    input  wire [WIDTH-1:0] in2,
-    output wire [WIDTH-1:0] sum,
-    output wire [WIDTH-1:0] carry
-);
-    assign sum = in0 ^ in1 ^ in2;   // exact, always
-
-    // exact majority for upper (WIDTH-APPROX_LSBS) bits
-    assign carry[WIDTH-1:APPROX_LSBS] =
-        (in0[WIDTH-1:APPROX_LSBS] & in1[WIDTH-1:APPROX_LSBS]) |
-        (in1[WIDTH-1:APPROX_LSBS] & in2[WIDTH-1:APPROX_LSBS]) |
-        (in0[WIDTH-1:APPROX_LSBS] & in2[WIDTH-1:APPROX_LSBS]);
-
-    // approximate (OR) only for lowest APPROX_LSBS bits
-    assign carry[APPROX_LSBS-1:0] = in0[APPROX_LSBS-1:0] | in1[APPROX_LSBS-1:0];
-endmodule
 
 module wallace_mac #(
     parameter DATA_WIDTH  = 8,
@@ -96,7 +78,7 @@ wire [PP_WIDTH-1:0] pp7 = pp_flat[7*PP_WIDTH +: PP_WIDTH];
 // ---- Stage 2: Wallace tree reduction ----
 wire [PP_WIDTH-1:0] s0_0, c0_0, s0_1, c0_1;
 
-// Stage 0 (closest to LSB partial products) — approx active in Config A and B
+// Stage 0: first carry-save reduction level — approx active in Config A and B
 generate
 if (APPROX_MODE >= 1) begin : g_csa0_approx
     csa_3to2_approx #(.WIDTH(PP_WIDTH), .APPROX_LSBS(APPROX_LSBS)) u_csa0_0 (.in0(pp0), .in1(pp1), .in2(pp2), .sum(s0_0), .carry(c0_0));
