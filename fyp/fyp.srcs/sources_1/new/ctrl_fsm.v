@@ -1,88 +1,114 @@
 `timescale 1ns/1ps
 
-// ============================================================
-// ctrl_fsm.v
-// Control FSM: IDLE -> LOAD -> COMPUTE -> DONE
-// ============================================================
+// Synchronous-memory dot-product controller.
+// BRAM samples mem_rd_en and addresses at a rising edge.
+// Its outputs become available after that edge; mac_valid_in
+// qualifies those operands at the following rising edge.
 module ctrl_fsm #(
-    parameter NUM_MACS = 16   // number of MAC ops per inference (placeholder,
-                              // depends on final CNN layer dimensions from Teammate A)
+    parameter COUNT_WIDTH = 16
 )(
     input  wire clk,
     input  wire rst_n,
-    input  wire start,        // from CTRL.START register
+    input  wire soft_reset,
+    input  wire start,
+    input  wire clear_done,
+    input  wire [COUNT_WIDTH-1:0] mac_total,
     input  wire mac_valid_out,
-    output reg  busy,
-    output reg  done,
-    output reg  mac_valid_in,
-    output reg  accum_clear,
-    output reg  [31:0] fetch_addr,   // address into Feature/Weight BRAM
-    input  wire clear_done           // pulsed when RISC-V reads OUTPUT
+
+    output reg busy,
+    output reg done,
+    output wire accum_clear,
+    output wire mem_rd_en,
+    output wire [COUNT_WIDTH-1:0] fetch_index,
+    output reg mac_valid_in
 );
 
-    localparam IDLE    = 2'd0;
-    localparam LOAD    = 2'd1;
-    localparam COMPUTE = 2'd2;
-    localparam DONE_ST = 2'd3;
+    localparam IDLE  = 2'd0;
+    localparam CLEAR = 2'd1;
+    localparam RUN   = 2'd2;
 
-    reg [1:0]  state;
-    reg [31:0] mac_count;
+    reg [1:0] state;
+    reg [COUNT_WIDTH-1:0] total;
+    reg [COUNT_WIDTH-1:0] issued;
+    reg [COUNT_WIDTH-1:0] completed;
 
-        always @(posedge clk or negedge rst_n) begin
+    assign fetch_index = issued;
+
+    // At most one activation/weight pair requested per clock.
+    assign mem_rd_en =
+        (state == RUN) && (issued < total) && !soft_reset;
+
+    assign accum_clear = (state == CLEAR) || soft_reset;
+
+    always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state        <= IDLE;
-            busy         <= 1'b0;
-            done         <= 1'b0;
-            mac_valid_in <= 1'b0;
-            accum_clear  <= 1'b0;
-            mac_count    <= 32'd0;
-            fetch_addr   <= 32'd0;
+            total        <= 0;
+            issued       <= 0;
+            completed    <= 0;
+            busy         <= 0;
+            done         <= 0;
+            mac_valid_in <= 0;
+        end else if (soft_reset) begin
+            state        <= IDLE;
+            total        <= 0;
+            issued       <= 0;
+            completed    <= 0;
+            busy         <= 0;
+            done         <= 0;
+            mac_valid_in <= 0;
         end else begin
+
+            // Delay request-valid by exactly the synchronous
+            // memory read latency (one clock).
+            mac_valid_in <= mem_rd_en;
+
             case (state)
                 IDLE: begin
-                    done <= 1'b0;
+                    if (clear_done)
+                        done <= 0;
+
+                    // Wrapper only issues START for a valid count
+                    // when no previous result is pending.
                     if (start) begin
-                        state       <= LOAD;
-                        busy        <= 1'b1;
-                        accum_clear <= 1'b1;
-                        mac_count   <= 32'd0;
-                        fetch_addr  <= 32'd0;
+                        total     <= mac_total;
+                        issued    <= 0;
+                        completed <= 0;
+                        busy      <= 1;
+                        done      <= 0;
+                        state     <= CLEAR;
                     end
                 end
 
-                LOAD: begin
-                    accum_clear  <= 1'b0;
-                    state        <= COMPUTE;
-                    mac_valid_in <= 1'b1;   // pulse for operand 0
+                CLEAR: begin
+                    // Accumulator is synchronously cleared here.
+                    state <= RUN;
                 end
 
-                COMPUTE: begin
-                    // one operand consumed per cycle while mac_valid_in is high
-                    if (mac_valid_in) begin
-                        if (mac_count == NUM_MACS - 1) begin
-                            mac_valid_in <= 1'b0;   // last operand issued
-                        end else begin
-                            mac_count  <= mac_count + 1;
-                            fetch_addr <= fetch_addr + 1;
+                RUN: begin
+                    if (mem_rd_en)
+                        issued <= issued + 1'b1;
+
+                    // Retire only actual MAC output-valid events.
+                    // Issuing the final memory request is NOT DONE.
+                    if (mac_valid_out) begin
+                        completed <= completed + 1'b1;
+
+                        if (completed == total - 1'b1) begin
+                            busy  <= 0;
+                            done  <= 1;
+                            state <= IDLE;
                         end
                     end
-                    // wait for the final result to land before leaving
-                    if (!mac_valid_in && mac_valid_out) begin
-                        state <= DONE_ST;
-                    end
                 end
 
-                DONE_ST: begin
-                    busy <= 1'b0;
-                    done <= 1'b1;
-                    if (clear_done) begin
-                        state <= IDLE;
-                    end
+                default: begin
+                    state        <= IDLE;
+                    busy         <= 0;
+                    done         <= 0;
+                    mac_valid_in <= 0;
                 end
-
-                default: state <= IDLE;
             endcase
         end
     end
-
 endmodule
